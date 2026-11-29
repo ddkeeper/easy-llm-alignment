@@ -13,7 +13,6 @@ easy-llm-alignment/
 │   ├── prompting_baselines.py      # 提示词基线：三种模板各跑一遍测试集，按格式/答案分类统计
 │   ├── grpo_train.py               # GRPO 训练入口：同步权重、采样、更新、评估
 │   ├── run_experiments.sh          # 四组 GRPO 实验的批量入口
-│   ├── plot_grpo_results.py        # 把训练日志画成 3.3 节用的图
 │   └── ...                         # 其他实验与分析脚本
 ├── utils/                          # 公共实现
 │   ├── grpo.py                     # GRPO 损失、组内归一化、pass@k
@@ -23,7 +22,7 @@ easy-llm-alignment/
 ├── prompts/                        # 三个提示词模板
 ├── data/                           # 数据集
 │   └── gsm8k/
-├── results/                        # 整理后的实验记录：训练日志、案例统计与图，notebook 从这里读数
+├── results/                        # notebook 里引用到的图
 ├── environment.yml
 └── README.md
 ```

@@ -4,6 +4,14 @@ outputs/*
 # 轨迹采样的原始输出，几十 MB，可用 scripts/sample_rollouts.py 重跑
 results/case_study/raw/
 
+# 出图与案例研究脚本及其产物：教程只保留 notebook 引用到的图，其余留本地
+scripts/plot_grpo_results.py
+scripts/sample_rollouts.py
+scripts/analyze_rollouts.py
+results/grpo/
+results/case_study/tables/
+results/case_study/cases/
+
 # 自用内容：讲解配图、参考实现、写文档用的提示词、AI 协作约定
 assets/
 reference/
