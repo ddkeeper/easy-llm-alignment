@@ -4,3 +4,6 @@
 
 # Notebook 统一 LF，避免不同平台改动时产生整文件 diff
 *.ipynb text eol=lf
+
+# shell 脚本强制 LF，Windows 上 clone 后若是 CRLF，bash 会报 $'\r': command not found
+*.sh text eol=lf

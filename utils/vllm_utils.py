@@ -1,7 +1,7 @@
 """vLLM 服务的封装：起服务、发请求、同步权重。
 
 本章只用到前两件事——起一个 vLLM 服务，把一批 prompt 喂进去拿生成结果。
-权重同步（init_weight_sync / sync_policy_weights）留给第 4 章 GRPO：每一步更新完策略，
+权重同步（init_weight_sync / sync_policy_weights）放在 3.2.2 讲：每一步更新完策略，
 得把新权重推给 vLLM，采样才算 on-policy。
 
 ⚠️ 起服务那一套用了 pkill / killpg，只能在 Linux（或 WSL）上跑。
@@ -22,6 +22,12 @@ from dataclasses import dataclass
 import torch
 
 logger = logging.getLogger(__name__)
+
+# NCCL 权重同步的打包缓冲：vLLM 默认 1 GiB × 2，训练端与推理端各一份（约 2 GiB）。
+# 显存紧张时压到 256 MiB：同步改成多切几块，1B 模型只慢不到 1 s，两端各省约 1.75 GiB。
+# producer 与 consumer 必须用同一组值，所以两边都从这里取。
+PACKED_BUFFER_BYTES = 256 * 1024 * 1024
+PACKED_NUM_BUFFERS = 2
 
 
 @dataclass
@@ -45,6 +51,8 @@ class VLLMServer:
     load_format: str = "auto"             # "auto" 加载真实权重；"dummy" 只起服务不加载，调通链路用
     logging_level: str = "ERROR"
     gpu_memory_utilization: float = 0.9   # vLLM 最多占这张卡多少比例的显存
+    kv_cache_memory_bytes: int | None = None  # 写死 KV cache 大小，跳过启动时的空闲显存 profiling
+    weight_sync_backend: str = "nccl"     # "nccl" 双卡；"ipc" 训练与推理同卡
     launch_server: bool = True            # True 自己拉起 vllm serve；False 连一个已经跑着的服务
     startup_timeout: int = 600            # 等模型加载完的上限，1B 模型一般一两分钟
     shutdown_timeout: int = 30
@@ -53,6 +61,7 @@ class VLLMServer:
         self.base_url = f"http://{self.host}:{self.port}"
         self.process = None
         self.weight_sync_group = None
+        self._sync_ready = False
 
     def start(self) -> None:
         """起服务并等到 /health 能通。launch_server=False 时只等，不拉进程。"""
@@ -67,6 +76,8 @@ class VLLMServer:
                 load_format=self.load_format,
                 logging_level=self.logging_level,
                 gpu_memory_utilization=self.gpu_memory_utilization,
+                kv_cache_memory_bytes=self.kv_cache_memory_bytes,
+                weight_sync_backend=self.weight_sync_backend,
             )
             atexit.register(self.stop)
         wait_for_server(self.base_url, self.process, self.startup_timeout)
@@ -76,15 +87,20 @@ class VLLMServer:
         stop_server(self.process, timeout=self.shutdown_timeout)
 
     def init_weight_sync(self, policy_device: str):
-        """开一条 NCCL 通道，供后面把策略权重推给 vLLM。第 4 章用。"""
-        self.weight_sync_group = init_weight_sync(self.base_url, policy_device)
+        """开一条权重通道，供后面把策略权重推给 vLLM。3.2.2 用。"""
+        self.weight_sync_group = init_weight_sync(
+            self.base_url, policy_device, self.weight_sync_backend
+        )
+        self._sync_ready = True
         return self.weight_sync_group
 
     def sync_policy_weights(self, policy: torch.nn.Module) -> None:
-        """把当前策略的权重同步进 vLLM，并清掉旧的 prefix cache。第 4 章用。"""
-        if self.weight_sync_group is None:
+        """把当前策略的权重同步进 vLLM，并清掉旧的 prefix cache。3.2.2 用。"""
+        if not self._sync_ready:
             raise RuntimeError("Call init_weight_sync before sync_policy_weights.")
-        sync_policy_weights(policy, self.base_url, self.weight_sync_group)
+        sync_policy_weights(
+            policy, self.base_url, self.weight_sync_group, self.weight_sync_backend
+        )
 
     def generate_completions(
         self,
@@ -144,19 +160,26 @@ def start_server(
     load_format: str,
     logging_level: str,
     gpu_memory_utilization: float = 0.9,
+    kv_cache_memory_bytes: int | None = None,
+    weight_sync_backend: str = "nccl",
 ) -> subprocess.Popen:
     """拼出 vllm serve 命令并拉起子进程。
 
     几个旗标值得知道：
         --enable-prefix-caching    同一段前缀的 KV 直接复用。prompt 模板固定时省很多算力
         --gpu-memory-utilization   把显存吃到这个比例，剩下留给别人
-        --weight-transfer-config   开一条 NCCL 通道，第 4 章用它把新权重推进来
+        --kv-cache-memory-bytes    直接指定 KV cache 大小，跳过启动时的空闲显存 profiling
+        --weight-transfer-config   开一条权重通道，3.2.2 用它把新权重推进来
         --load-format              "dummy" 可以跳过加载真实权重，先验证链路通不通
     """
     env = os.environ.copy()
     env["CUDA_VISIBLE_DEVICES"] = str(gpu)
     env["VLLM_SERVER_DEV_MODE"] = "1"
     env["VLLM_LOGGING_LEVEL"] = logging_level
+    if weight_sync_backend == "ipc":
+        # IPC 靠 pickle 传 CUDA 句柄，vLLM 默认拒绝反序列化，必须显式放行。
+        # 只影响本机 127.0.0.1 的服务，不对外暴露。
+        env["VLLM_ALLOW_INSECURE_SERIALIZATION"] = "1"
     command = [
         "vllm",
         "serve",
@@ -175,10 +198,14 @@ def start_server(
         "--tensor-parallel-size",
         "1",
         "--weight-transfer-config",
-        json.dumps({"backend": "nccl"}),
+        json.dumps({"backend": weight_sync_backend}),
         "--load-format",
         load_format,
     ]
+    if kv_cache_memory_bytes:
+        # 显式指定 KV cache 会跳过 vLLM 的空闲显存 profiling，也就不会再触发
+        # "Error in memory profiling" 断言；和别人共用显卡时必须给死值。
+        command += ["--kv-cache-memory-bytes", str(kv_cache_memory_bytes)]
     logger.info("Starting vLLM server: %s", " ".join(command))
     return subprocess.Popen(command, env=env, start_new_session=True)
 
@@ -255,8 +282,16 @@ def generate_completions(
     return completions
 
 
-def init_weight_sync(vllm_base_url: str, policy_device: str):
-    """和 vLLM 服务约定一条 NCCL 通道：本机当一个 rank，vLLM 那边当其余 rank。第 4 章用。"""
+def init_weight_sync(vllm_base_url: str, policy_device: str, backend: str = "nccl"):
+    """和 vLLM 服务约定一条权重通道：本机当一个 rank，vLLM 那边当其余 rank。3.2.2 用。
+
+    backend="ipc" 时不建 NCCL 组：训练与推理在同一张卡上，直接传 CUDA 句柄零拷贝。
+    """
+    if backend == "ipc":
+        # IPC 后端不需要通信组，init_info 传空 dataclass 即可
+        _http_json("POST", f"{vllm_base_url}/init_weight_transfer_engine", {"init_info": {}}, 60)
+        return None
+
     from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
     from vllm.utils.network_utils import get_ip, get_open_port
 
@@ -292,42 +327,58 @@ def init_weight_sync(vllm_base_url: str, policy_device: str):
     return weight_sync_group
 
 
-def sync_policy_weights(policy: torch.nn.Module, vllm_base_url: str, weight_sync_group) -> None:
+def sync_policy_weights(policy: torch.nn.Module, vllm_base_url: str,
+                        weight_sync_group, backend: str = "nccl") -> None:
     """把策略权重推进 vLLM，并作废由旧权重算出来的 KV cache。
 
     顺序不能换：先 pause 让服务停手，再传权重，最后 reset 缓存并 resume。
     否则传一半时进来的请求会读到新旧混合的权重。
     """
-    from vllm.distributed.weight_transfer.nccl_engine import (
-        NCCLTrainerSendWeightsArgs,
-        NCCLWeightTransferEngine,
-    )
-
     weights = list(policy.named_parameters())
-    update_info = {
-        "names": [name for name, _ in weights],
-        "dtype_names": [str(tensor.dtype).split(".")[-1] for _, tensor in weights],
-        "shapes": [list(tensor.shape) for _, tensor in weights],
-        "packed": True,
-    }
-
     torch.cuda.set_device(next(policy.parameters()).device)
     _http_json("POST", f"{vllm_base_url}/pause", timeout=60)
-    with ThreadPoolExecutor(max_workers=1) as executor:
-        update_future = executor.submit(
-            _http_json,
-            "POST",
-            f"{vllm_base_url}/update_weights",
-            {"update_info": update_info},
-            300,
-        )
-        NCCLWeightTransferEngine.trainer_send_weights(
+
+    if backend == "ipc":
+        # 训练与推理同卡：传 CUDA IPC 句柄，不分配打包缓冲（省掉两端各约 2 GiB）。
+        # NCCL 在两个进程共卡时会直接报 "Duplicate GPU detected"，只能走这条。
+        from vllm.distributed.weight_transfer.ipc_engine import IPCWeightTransferEngine
+
+        IPCWeightTransferEngine.trainer_send_weights(
             iterator=iter(weights),
-            trainer_args=NCCLTrainerSendWeightsArgs(
-                group=weight_sync_group,
-                packed=True,
-            ),
+            trainer_args={"mode": "http", "url": vllm_base_url},
         )
-        update_future.result()
+    else:
+        from vllm.distributed.weight_transfer.nccl_engine import (
+            NCCLTrainerSendWeightsArgs,
+            NCCLWeightTransferEngine,
+        )
+
+        update_info = {
+            "names": [name for name, _ in weights],
+            "dtype_names": [str(tensor.dtype).split(".")[-1] for _, tensor in weights],
+            "shapes": [list(tensor.shape) for _, tensor in weights],
+            "packed": True,
+            "packed_buffer_size_bytes": PACKED_BUFFER_BYTES,
+            "packed_num_buffers": PACKED_NUM_BUFFERS,
+        }
+
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            update_future = executor.submit(
+                _http_json,
+                "POST",
+                f"{vllm_base_url}/update_weights",
+                {"update_info": update_info},
+                300,
+            )
+            NCCLWeightTransferEngine.trainer_send_weights(
+                iterator=iter(weights),
+                trainer_args=NCCLTrainerSendWeightsArgs(
+                    group=weight_sync_group,
+                    packed=True,
+                    packed_buffer_size_bytes=PACKED_BUFFER_BYTES,
+                    packed_num_buffers=PACKED_NUM_BUFFERS,
+                ),
+            )
+            update_future.result()
     _http_json("POST", f"{vllm_base_url}/reset_prefix_cache", timeout=60)
     _http_json("POST", f"{vllm_base_url}/resume", timeout=60)

@@ -19,7 +19,8 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT))
 
-from utils.drgrpo_grader import question_only_reward_fn, r1_zero_reward_fn
+from utils.data import load_gsm8k
+from utils.prompts import MODES, load_prompt, sampling_params
 from utils.vllm_utils import VLLMServer
 
 # ---------------------------------- 配置 ----------------------------------
@@ -30,64 +31,17 @@ HOST = "127.0.0.1"
 PORT = 8000  # vLLM 服务端口，与启动命令里的 --port 一致；客户端跨机直连时填服务端的端口
 GPU = 0  # 只在 LAUNCH_SERVER=True 时生效
 
-SAMPLING = {
-    "max_tokens": 512,  # 文档 3.4
-    "temperature": 1.0,  # 文档 3.4（top-p 用 vLLM 默认的 1.0）
-    "seed": 0,
-    "n": 1,  # generate_completions 必定读这个键，只采一条也要写
-}
-# 停止串只给 r1_zero 系列。question_only 没要求输出 </answer>，
-# 给它设这个停止符会把正常回答截断
-STOP = {"stop": ["</answer>"], "include_stop_str_in_output": True}
+MAX_TOKENS = 512  # 文档 3.4
+TEMPERATURE = 1.0  # 文档 3.4（top-p 用 vLLM 默认的 1.0）
+SEED = 0
 
 BATCH_SIZE = 64  # 每次 HTTP 请求塞多少条 prompt，只决定分块，不影响返回顺序
 NUM_EXAMPLES = None  # 调试时填个小数字；None = 跑完整测试集 1319 条
 REVIEW_LIMIT = 50  # review.md 里每类列多少条
 
-# 一个 mode 就三件事：用哪份模板、用哪个 reward fn、要不要停止串
-MODES = {
-    "question_only": {
-        "template": "question_only.prompt",
-        "reward_fn": question_only_reward_fn,  # 在 \boxed{} 里找答案
-        "stop": False,
-    },
-    "r1_zero": {
-        "template": "r1_zero.prompt",
-        "reward_fn": r1_zero_reward_fn,  # 看 <think> / <answer> 标签
-        "stop": True,
-    },
-    "r1_zero_three_shot": {
-        "template": "r1_zero_three_shot_gsm8k.prompt",
-        "reward_fn": r1_zero_reward_fn,
-        "stop": True,
-    },
-}
-
 DATA_DIR = _ROOT / "data" / "gsm8k"
-PROMPT_DIR = _ROOT / "prompts"
 OUTPUT_DIR = _ROOT / "outputs" / "prompting_baselines_try" # 结果输出的根目录
 # --------------------------------------------------------------------------
-
-
-def load_gsm8k(path) -> list[dict]:
-    """读 jsonl，返回 [{"question": str, "gold": str}]。
-
-    原始 answer 是 "{rationale} #### {answer}"，打分只要最后那个答案，
-    所以按最后一个 #### 切开再 strip。
-    """
-    examples = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            if not line.strip():
-                continue
-            record = json.loads(line)
-            examples.append(
-                {
-                    "question": record["question"],
-                    "gold": record["answer"].rsplit("####", 1)[-1].strip(),
-                }
-            )
-    return examples
 
 
 def summarize(rows) -> dict:
@@ -146,7 +100,7 @@ def main() -> None:
         host=HOST,
         port=PORT,
         gpu=GPU,
-        seed=SAMPLING["seed"],
+        seed=SEED,
         launch_server=LAUNCH_SERVER,
     )
     server.start()
@@ -156,11 +110,11 @@ def main() -> None:
         for mode, cfg in MODES.items():
             # 1. 拼提示词。模板里只有 {question} 一个占位符，用 format；
             #    不能用 replace——r1_zero 正文里有 "The User asks a question"，会被一起换掉
-            template = (PROMPT_DIR / cfg["template"]).read_text(encoding="utf-8")
+            template = load_prompt(mode)
             prompts = [template.format(question=ex["question"]) for ex in examples]
 
-            # 2. 生成
-            params = {**SAMPLING, **STOP} if cfg["stop"] else SAMPLING
+            # 2. 生成。只采一条，n=1；stop 由 mode 决定，question_only 不加
+            params = sampling_params(mode, MAX_TOKENS, TEMPERATURE, SEED, n=1)
             completions = server.generate_completions(prompts, params, BATCH_SIZE)
             assert len(completions) == len(prompts)  # 返回顺序与 prompts 一一对应
 
